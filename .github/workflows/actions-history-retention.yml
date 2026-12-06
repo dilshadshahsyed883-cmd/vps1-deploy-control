@@ -1,0 +1,151 @@
+name: Automatic test workflow history retention
+
+on:
+  schedule:
+    - cron: '23 1 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview eligible deletions without deleting anything
+        type: boolean
+        default: true
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: vps1-test-history-retention
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+    steps:
+      - name: Remove expired test and CI run history safely
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import datetime as dt
+          import json
+          import os
+          import subprocess
+          import time
+
+          repo = os.environ["REPO"]
+          base = f"repos/{repo}/actions"
+          dry_run = os.environ.get("DRY_RUN", "").lower() == "true"
+          now = dt.datetime.now(dt.timezone.utc)
+          retention_days = {"success": 7, "failure": 7, "cancelled": 1}
+
+          # Only CI/test-style workflows. Deployment, release, production,
+          # recovery, cutover, artifact/package, and operational workflows
+          # are intentionally excluded.
+          explicit_safe = {
+              "infra-architecture-contracts.yml",
+              "infra-nginx-validate.yml",
+              "kokoro-source-check.yml",
+              "repository-contract.yml",
+              "scene-concat-sso-security.yml",
+              "shared-modules-offline.yml",
+              "validate.yml",
+              "vps1-per-app-cleanup-contract.yml",
+          }
+          protected_tokens = (
+              "release", "deploy", "production", "recovery", "cutover",
+              "artifact", "package", "install", "online", "pilot",
+              "snapshot", "transaction", "prune", "gc", "readback",
+              "proof", "ownership", "claim", "assignment", "watch",
+              "drift", "finalize", "staging",
+          )
+
+          def gh_json(*args):
+              return json.loads(subprocess.check_output(
+                  ["gh", "api", *args], text=True))
+
+          pages = gh_json("--paginate", "--slurp",
+                          f"{base}/workflows?per_page=100")
+          workflows = [w for page in pages for w in page.get("workflows", [])]
+          eligible = []
+          for workflow in workflows:
+              path = workflow.get("path", "").rsplit("/", 1)[-1]
+              is_ci = path.endswith("-ci.yml")
+              if path in explicit_safe:
+                  is_ci = True
+              if not is_ci or any(token in path.lower() for token in protected_tokens):
+                  continue
+              eligible.append(workflow)
+
+          print(f"Eligible CI workflows: {len(eligible)}; dry run: {dry_run}")
+          deleted = skipped_artifacts = 0
+          failures = []
+
+          for workflow in eligible:
+              wid = workflow["id"]
+              path = workflow.get("path", "").rsplit("/", 1)[-1]
+              try:
+                  run_pages = gh_json("--paginate", "--slurp",
+                                      f"{base}/workflows/{wid}/runs?per_page=100")
+              except subprocess.CalledProcessError:
+                  print(f"Could not list runs; preserving {path}")
+                  continue
+
+              runs = [run for page in run_pages
+                      for run in page.get("workflow_runs", [])]
+              for run in runs:
+                  if run.get("status") != "completed":
+                      continue
+                  conclusion = run.get("conclusion")
+                  if conclusion not in retention_days:
+                      continue
+                  updated = dt.datetime.fromisoformat(
+                      run["updated_at"].replace("Z", "+00:00"))
+                  if now - updated < dt.timedelta(days=retention_days[conclusion]):
+                      continue
+
+                  run_id = run["id"]
+                  endpoint = f"{base}/runs/{run_id}"
+                  try:
+                      # Preserve all run artifacts; deleting a workflow run
+                      # also deletes its artifacts. Fail closed on API errors.
+                      artifacts = gh_json(f"{endpoint}/artifacts?per_page=1")
+                      if artifacts.get("total_count", 0) > 0:
+                          skipped_artifacts += 1
+                          continue
+
+                      print(f"{'Would delete' if dry_run else 'Deleting'} "
+                            f"{run_id}: {path} ({conclusion})", flush=True)
+                      if dry_run:
+                          continue
+
+                      # Recheck immediately before deletion.
+                      current = gh_json(endpoint)
+                      current_updated = dt.datetime.fromisoformat(
+                          current["updated_at"].replace("Z", "+00:00"))
+                      current_conclusion = current.get("conclusion")
+                      if (current.get("status") != "completed"
+                          or current_conclusion not in retention_days
+                          or now - current_updated <
+                             dt.timedelta(days=retention_days[current_conclusion])):
+                          continue
+
+                      subprocess.run(
+                          ["gh", "api", "--method", "DELETE", endpoint],
+                          check=True,
+                      )
+                      deleted += 1
+                      time.sleep(0.2)
+                  except subprocess.CalledProcessError:
+                      # Never delete when artifact/status checks fail.
+                      failures.append(run_id)
+
+          print(f"Deleted: {deleted}; preserved runs with artifacts: "
+                f"{skipped_artifacts}; errors: {len(failures)}")
+          if failures:
+              raise SystemExit(f"Preserved after API errors; run IDs: {failures}")
+          PY
